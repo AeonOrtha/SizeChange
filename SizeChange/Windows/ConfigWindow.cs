@@ -2441,6 +2441,13 @@ public class ConfigWindow : Window, IDisposable
 
         if (ImGui.CollapsingHeader($"Growth Animation##{id}"))
         {
+            if (plugin.GrowthAnimationError is { } animationError)
+            {
+                ImGui.TextDisabled("Animation paused");
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip(animationError);
+                ImGui.SameLine();
+                if (ImGui.SmallButton($"Retry animation##{id}")) plugin.RetryGrowthAnimation();
+            }
             bool enableDeltaGrowthAnimation = settings.EnableDeltaGrowthAnimation;
             if (ImGui.Checkbox(
                     $"Enable Animation##{id}",

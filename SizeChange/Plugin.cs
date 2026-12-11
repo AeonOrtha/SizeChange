@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
@@ -101,6 +102,9 @@ public sealed class Plugin : IDalamudPlugin
     public readonly WindowSystem WindowSystem = new("SizeChange");
     private ConfigWindow ConfigWindow { get; init; }
     private readonly Dictionary<uint, SCCharacterState> CharacterIdToLastScaleMap = new();
+    private readonly GrowthAnimationSafety growthAnimationSafety = new();
+    internal string? GrowthAnimationError => growthAnimationSafety.Failure;
+    internal void RetryGrowthAnimation() => growthAnimationSafety.Retry();
     private readonly Dictionary<nint, uint> vfxActorIdentities = new();
     private readonly Dictionary<nint, nint> vfxActorModels = new();
     private readonly Dictionary<string, uint> TrackedPlayerEntityIds =
@@ -1417,8 +1421,8 @@ public sealed class Plugin : IDalamudPlugin
         bool triggerOvershoot = settings.GrowthFromDelta && !disable &&
             releasedGrowth && pulseGrowthAmount > 0f && settings.GrowthOvershootPercent > 0f;
 
-        // Each due pulse gets its own effects. A coincident normal release
-        // and chain link are both credited, without moving either timer.
+        // Account for every due pulse before optional feedback. A coincident
+        // normal release and chain link are both credited exactly once.
         for (int eventIndex = 0; eventIndex < 2; eventIndex++)
         {
             var pulseEvent = eventIndex == 0 ? rootPulse : chainPulse;
@@ -1439,70 +1443,8 @@ public sealed class Plugin : IDalamudPlugin
                 charState.LastGrowthReleaseIntervalSeconds = (currentTick - charState.LastGrowthReleaseTick) / 1000f;
             charState.LastGrowthReleaseTick = currentTick;
             charState.GrowthReleaseCount++;
-            if (pulse.IsChain)
-            {
-                charState.ChainPulseCount++;
-                TryPlayBonusVfx(actor, settings.GrowthBonuses.ChainVfxEnabled,
-                    settings.GrowthBonuses.ChainVfxLayers, chain: true);
-                TryPlayPulseSound(actor, actorGroup, PulseSoundKind.Chain, settings.GrowthBonuses.ChainSound, charState.GrowthMultiplier, firstChainLink: pulse.FirstChainLink);
-            }
-            if (pulse.Exceptional)
-            {
-                charState.ExceptionalPulseCount++;
-                TryPlayBonusVfx(actor, settings.GrowthBonuses.ExceptionalVfxEnabled, settings.GrowthBonuses.VfxLayers);
-                TryPlayPulseSound(actor, actorGroup, PulseSoundKind.Exceptional, settings.GrowthBonuses.ExceptionalSound, charState.GrowthMultiplier);
-            }
-            // Chain links have their own VFX/SCD only. In particular, never
-            // fall through into normal effects or the emote/TMB handlers.
-            // Scale overshoot is applied later, independently of this routing.
-            if (pulse.IsChain) continue;
-            long soundCooldownMilliseconds =
-                (long)(settings.DeltaGrowthSoundCooldownSeconds * 1000f);
-            bool soundCooldownElapsed =
-                soundCooldownMilliseconds <= 0 ||
-                charState.LastDeltaGrowthSoundTick == 0 ||
-                currentTick - charState.LastDeltaGrowthSoundTick >= soundCooldownMilliseconds;
-
-            if (soundCooldownElapsed &&
-                TryPlayDeltaGrowthSound(actor, settings, false, charState.GrowthMultiplier) == null)
-            {
-                charState.LastDeltaGrowthSoundTick = currentTick;
-            }
-
-            long vfxCooldownMilliseconds =
-                (long)(settings.DeltaGrowthVfxCooldownSeconds * 1000f);
-            bool vfxCooldownElapsed =
-                vfxCooldownMilliseconds <= 0 ||
-                charState.LastDeltaGrowthVfxTick == 0 ||
-                currentTick - charState.LastDeltaGrowthVfxTick >= vfxCooldownMilliseconds;
-
-            if (vfxCooldownElapsed &&
-                TryPlayDeltaGrowthVfx(
-                    actor,
-                    settings,
-                    false) == null)
-            {
-                charState.LastDeltaGrowthVfxTick = currentTick;
-            }
-
-            if (actorGroup == SCActorGroup.Monster)
-                monsterAnimations.Pulse(actor, Configuration.MonsterAnimationsFor(ObjectTable.SearchByEntityId(actor->EntityId)?.Name.TextValue ?? string.Empty), TryResolveActionTimeline);
-            if (actorGroup is SCActorGroup.Self or SCActorGroup.Player)
-            {
-                long animationCooldownMilliseconds =
-                    (long)(settings.DeltaGrowthAnimationCooldownSeconds * 1000f);
-                bool animationCooldownElapsed =
-                    animationCooldownMilliseconds <= 0 ||
-                    charState.LastDeltaGrowthAnimationTick == 0 ||
-                    currentTick - charState.LastDeltaGrowthAnimationTick >=
-                    animationCooldownMilliseconds;
-
-                if (animationCooldownElapsed && settings.EnableDeltaGrowthAnimation &&
-                    TryPlayDeltaGrowthAnimation(actor, settings, false) == null)
-                {
-                    charState.LastDeltaGrowthAnimationTick = currentTick;
-                }
-            }
+            if (pulse.IsChain) charState.ChainPulseCount++;
+            if (pulse.Exceptional) charState.ExceptionalPulseCount++;
         }
 
         if (!digestionPaused && !normalReleased)
@@ -1649,7 +1591,94 @@ public sealed class Plugin : IDalamudPlugin
 
         charState.PreviousHealth = health;
         charState.PreviousScale = scale;
+        // Commit consumed HP/proximity inputs, accumulator deadlines, chain
+        // accounting and transforms BEFORE calling optional playback APIs.
+        // A playback exception must never make next frame replay this input.
         CharacterIdToLastScaleMap[actor->EntityId] = charState;
+        if (rootPulse.HasValue || chainPulse.HasValue)
+        {
+            try { PlayReleasedGrowthFeedback(actor, actorGroup, settings, rootPulse, chainPulse, ref charState); }
+            finally
+            {
+                // Preserve successful cooldown updates even if later feedback
+                // fails. Logical growth was already committed above.
+                CharacterIdToLastScaleMap[actor->EntityId] = charState;
+            }
+        }
+    }
+
+    private unsafe void PlayReleasedGrowthFeedback(Character* actor, SCActorGroup actorGroup,
+        GrowthSettings settings, GrowthPulse? rootPulse, GrowthPulse? chainPulse, ref SCCharacterState charState)
+    {
+        for (int eventIndex = 0; eventIndex < 2; eventIndex++)
+        {
+            var pulseEvent = eventIndex == 0 ? rootPulse : chainPulse;
+            if (pulseEvent is not { } pulse) continue;
+            long currentTick = Environment.TickCount64;
+            if (pulse.IsChain)
+            {
+                TryPlayBonusVfx(actor, settings.GrowthBonuses.ChainVfxEnabled,
+                    settings.GrowthBonuses.ChainVfxLayers, chain: true);
+                TryPlayPulseSound(actor, actorGroup, PulseSoundKind.Chain, settings.GrowthBonuses.ChainSound, charState.GrowthMultiplier, firstChainLink: pulse.FirstChainLink);
+            }
+            if (pulse.Exceptional)
+            {
+                TryPlayBonusVfx(actor, settings.GrowthBonuses.ExceptionalVfxEnabled, settings.GrowthBonuses.VfxLayers);
+                TryPlayPulseSound(actor, actorGroup, PulseSoundKind.Exceptional, settings.GrowthBonuses.ExceptionalSound, charState.GrowthMultiplier);
+            }
+            // Chain links have their own VFX/SCD only. In particular, never
+            // fall through into normal effects or the emote/TMB handlers.
+            // Scale overshoot was applied independently before this feedback.
+            if (pulse.IsChain) continue;
+            long soundCooldownMilliseconds =
+                (long)(settings.DeltaGrowthSoundCooldownSeconds * 1000f);
+            bool soundCooldownElapsed =
+                soundCooldownMilliseconds <= 0 ||
+                charState.LastDeltaGrowthSoundTick == 0 ||
+                currentTick - charState.LastDeltaGrowthSoundTick >= soundCooldownMilliseconds;
+
+            if (soundCooldownElapsed &&
+                TryPlayDeltaGrowthSound(actor, settings, false, charState.GrowthMultiplier) == null)
+            {
+                charState.LastDeltaGrowthSoundTick = currentTick;
+            }
+
+            long vfxCooldownMilliseconds =
+                (long)(settings.DeltaGrowthVfxCooldownSeconds * 1000f);
+            bool vfxCooldownElapsed =
+                vfxCooldownMilliseconds <= 0 ||
+                charState.LastDeltaGrowthVfxTick == 0 ||
+                currentTick - charState.LastDeltaGrowthVfxTick >= vfxCooldownMilliseconds;
+
+            if (vfxCooldownElapsed &&
+                TryPlayDeltaGrowthVfx(
+                    actor,
+                    settings,
+                    false) == null)
+            {
+                charState.LastDeltaGrowthVfxTick = currentTick;
+            }
+
+            if (actorGroup == SCActorGroup.Monster)
+                monsterAnimations.Pulse(actor, Configuration.MonsterAnimationsFor(ObjectTable.SearchByEntityId(actor->EntityId)?.Name.TextValue ?? string.Empty), TryResolveActionTimeline);
+            if (actorGroup is SCActorGroup.Self or SCActorGroup.Player)
+            {
+                long animationCooldownMilliseconds =
+                    (long)(settings.DeltaGrowthAnimationCooldownSeconds * 1000f);
+                bool animationCooldownElapsed =
+                    animationCooldownMilliseconds <= 0 ||
+                    charState.LastDeltaGrowthAnimationTick == 0 ||
+                    currentTick - charState.LastDeltaGrowthAnimationTick >=
+                    animationCooldownMilliseconds;
+
+                if (animationCooldownElapsed && settings.EnableDeltaGrowthAnimation &&
+                    TryPlayDeltaGrowthAnimation(actor, settings, false) == null)
+                {
+                    charState.LastDeltaGrowthAnimationTick = currentTick;
+                }
+            }
+        }
+
     }
 
     internal unsafe string TestDeltaGrowthSound(GrowthSettings settings)
@@ -1885,6 +1914,7 @@ public sealed class Plugin : IDalamudPlugin
             return "Cannot test: the local player is unavailable.";
         }
 
+        growthAnimationSafety.Retry();
         string? error = TryPlayDeltaGrowthAnimation(
             (Character*)localPlayer.Address,
             settings,
@@ -1898,10 +1928,20 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private unsafe string? TryPlayDeltaGrowthAnimation(
+        Character* actor, GrowthSettings settings, bool ignoreEnabled, string? selectedPath = null)
+        => growthAnimationSafety.Run(
+            () => TryPlayDeltaGrowthAnimationCore(actor, settings, ignoreEnabled, selectedPath),
+            ex => Log.Error(ex, "Growth animation paused; growth accounting continues. Use Retry animation in settings after resolving the playback error."));
+
+    // Keep JIT resolution of this patch-sensitive API inside the guarded call.
+    // A catch inside this method alone cannot catch its own MissingMethodException
+    // when the runtime cannot compile the method body.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private unsafe string? TryPlayDeltaGrowthAnimationCore(
         Character* actor,
         GrowthSettings settings,
         bool ignoreEnabled,
-        string? selectedPath = null)
+        string? selectedPath)
     {
         if (!ignoreEnabled && !settings.EnableDeltaGrowthAnimation)
         {
@@ -1932,7 +1972,10 @@ public sealed class Plugin : IDalamudPlugin
             return error;
         }
 
-        actor->Timeline.PlayActionTimeline(actionTimelineId);
+        // Current FFXIVClientStructs returns bool (the former void ABI was removed).
+        // Discarding the value preserves playback semantics and requires the
+        // current non-void signature at build time.
+        _ = actor->Timeline.PlayActionTimeline(actionTimelineId);
         return null;
     }
 
